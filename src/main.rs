@@ -8,10 +8,14 @@
 //! Wiring:
 //! - Models seed from rig's built-in catalog (opencode-go vendor) and are
 //!   refreshed live via the client's list_models() once a key is set
-//!   (verify() + list on startup and on settings save).
+//!   (startup and on settings save; rig's Go dialect has no verify
+//!   endpoint - nothing checks a key without spending tokens).
 //! - The variant list is rebuilt per selected model from the catalog spec's
 //!   ReasoningSupport, so only efforts the model actually takes are offered.
-//! - Requests use spec.default_options(reasoning) plus the session cache key.
+//! - Rig's Go gateway refuses typed reasoning options, so the variant is
+//!   sent via additional_params in the shape the model's API route takes
+//!   (reasoning_effort / reasoning.effort / thinking.budget_tokens), plus
+//!   the session cache key in GenerationOptions.
 //! - Turns stream: reasoning fragments land in a Thinking timeline entry and
 //!   text fragments in the Assistant entry, then FinalResponse's content
 //!   (thinking included) and usage replace them authoritatively.
@@ -78,12 +82,20 @@ impl SearchableListItem for ModelChoice {
     }
 }
 
+/// Which of OpenCode Go's three APIs serves a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GoRoute {
+    Chat,
+    Responses,
+    Messages,
+}
+
 /// What sending needs to know about a model, extracted from its catalog
 /// spec (or defaults for a live-only model).
 #[derive(Clone)]
 struct ModelMeta {
     choice: ModelChoice,
-    anthropic: bool,
+    route: GoRoute,
     support: ReasoningSupport,
 }
 
@@ -420,14 +432,14 @@ impl HarnessView {
                         this.apply_models(metas, window, cx);
                         this.push_entry(
                             EntryKind::System,
-                            format!("OpenCode Go key verified; {count} models available."),
+                            format!("Model list refreshed from OpenCode Go: {count} models."),
                             "",
                         );
                     }
                     Err(error) => {
                         this.push_entry(
                             EntryKind::System,
-                            format!("Key check / model refresh failed: {error}"),
+                            format!("Model refresh failed: {error}"),
                             "",
                         );
                     }
@@ -577,7 +589,7 @@ impl HarnessView {
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
                                 .child(
-                                    "Paste your key from opencode.ai/auth. It is stored locally                                      (scanlateit/opencode-go-key.txt), verified against OpenCode Go                                      on save, and sent only to OpenCode Go through rig.",
+                                    "Paste your key from opencode.ai/auth. It is stored locally                                      (scanlateit/opencode-go-key.txt), the model list refreshes from OpenCode Go                                      on save, and sent only to OpenCode Go through rig.",
                                 ),
                         ),
                 )
@@ -612,7 +624,7 @@ impl HarnessView {
         let theme = cx.theme();
         match entry.kind {
             EntryKind::Thinking if entry.text.trim().is_empty() => None,
-            EntryKind::Assistant if entry.text.is_empty() && self.sending => None,
+            EntryKind::Assistant if entry.text.is_empty() => None,
             EntryKind::User | EntryKind::Assistant => {
                 let (label, is_user) = if entry.kind == EntryKind::User {
                     ("You", true)
@@ -826,39 +838,29 @@ async fn rig_stream_chat(
     assistant_idx: usize,
 ) -> (Vec<rig::message::Message>, Result<StreamOutcome, String>) {
     let spec = catalog_spec(&model_id);
-    let mut options = match spec {
-        Some(spec) => spec.default_options(reasoning),
-        None => {
-            let mut options = GenerationOptions::default();
-            if let Some(reasoning) = reasoning {
-                options = options.reasoning(reasoning);
-            }
-            options
-        }
-    };
-    // One cache key per conversation: Go routes its turns together by it.
-    options = options.cache_key(session_id);
-    // Listed support is exact, so an unsupported option is a real error;
-    // unknown support keeps rig's "refuses nothing" behaviour lenient.
-    let policy = match spec.map(|spec| &spec.reasoning) {
-        Some(ReasoningSupport::Listed { .. } | ReasoningSupport::None) => {
-            OnUnsupported::Error
-        }
-        _ => OnUnsupported::Ignore,
-    };
-    options = options.on_unsupported(policy);
-
-    let anthropic = matches!(
-        spec.and_then(|spec| spec.format()),
-        Some(rig::providers::registry::Format::Anthropic)
-    );
-    let result = if anthropic {
+    let route = spec.map(route_from_spec).unwrap_or(GoRoute::Chat);
+    let budget = spec.and_then(|spec| match &spec.reasoning {
+        ReasoningSupport::Listed { budget, .. } => budget.as_ref(),
+        _ => None,
+    });
+    let additional_params = reasoning_params(route, reasoning, budget);
+    // Rig's Go gateway dialect refuses every typed generation option
+    // ("send it through additional_params"), so the variant travels as
+    // additional_params on the rig agent (above) and only the session
+    // cache key goes in GenerationOptions - it still sets Go's
+    // x-opencode-session header. Policy stays Ignore so a stray mapped
+    // option can never fail the send.
+    let options = GenerationOptions::default()
+        .cache_key(session_id)
+        .on_unsupported(OnUnsupported::Ignore);
+    let result = if route == GoRoute::Messages {
         let client = rig::providers::opencode::go_anthropic_new(api_key);
         run_stream(
             client.completion(model_id),
             &prompt_text,
             &mut history,
             options,
+            additional_params,
             &view,
             cx,
             thinking_idx,
@@ -872,6 +874,7 @@ async fn rig_stream_chat(
             &prompt_text,
             &mut history,
             options,
+            additional_params,
             &view,
             cx,
             thinking_idx,
@@ -887,17 +890,21 @@ async fn run_stream(
     prompt_text: &str,
     history: &mut Vec<rig::message::Message>,
     options: GenerationOptions,
+    additional_params: Option<rig::serde_json::Value>,
     view: &WeakEntity<HarnessView>,
     cx: &mut AsyncApp,
     thinking_idx: usize,
     assistant_idx: usize,
 ) -> Result<StreamOutcome, String> {
-    let agent = rig::AgentBuilder::new(model)
+    let mut builder = rig::AgentBuilder::new(model)
         .preamble(
             "You are a helpful assistant in a test harness app. Answer directly and concisely.",
         )
-        .options(options)
-        .build();
+        .options(options);
+    if let Some(params) = additional_params {
+        builder = builder.additional_params(params);
+    }
+    let agent = builder.build();
     let mut stream = agent
         .prompt(prompt_text)
         .history(history.iter().cloned())
@@ -1050,11 +1057,94 @@ fn meta_from_spec(spec: &ModelSpec) -> ModelMeta {
             id: SharedString::from(spec.id.clone()),
             title: SharedString::from(title),
         },
-        anthropic: matches!(
-            spec.format(),
-            Some(rig::providers::registry::Format::Anthropic)
-        ),
+        route: route_from_spec(spec),
         support: spec.reasoning.clone(),
+    }
+}
+
+/// Which of Go's three APIs serves a model, from its catalog spec: the
+/// provider format for Messages models, else the row's provider override
+/// (shape / AI SDK package / API URL) for the OpenAI-format routes.
+fn route_from_spec(spec: &ModelSpec) -> GoRoute {
+    if matches!(
+        spec.format(),
+        Some(rig::providers::registry::Format::Anthropic)
+    ) {
+        return GoRoute::Messages;
+    }
+    if let Some(provider) = &spec.details.provider {
+        if let Some(shape) = provider.shape.as_deref() {
+            match shape {
+                "responses" => return GoRoute::Responses,
+                "messages" | "anthropic" => return GoRoute::Messages,
+                _ => {}
+            }
+        }
+        if let Some(npm) = provider.npm.as_deref() {
+            if npm.contains("anthropic") {
+                return GoRoute::Messages;
+            }
+            if npm == "@ai-sdk/openai" {
+                return GoRoute::Responses;
+            }
+        }
+        if let Some(api) = provider.api.as_deref() {
+            if api.contains("/anthropic") {
+                return GoRoute::Messages;
+            }
+            if api.contains("/responses") {
+                return GoRoute::Responses;
+            }
+        }
+    }
+    GoRoute::Chat
+}
+
+/// The variant as additional_params JSON in the shape the model's API
+/// route takes. (Rig's Go gateway dialect has no typed reasoning mapping
+/// and refuses GenerationOptions.reasoning; its error says to send it
+/// through additional_params.)
+fn reasoning_params(
+    route: GoRoute,
+    reasoning: Option<Reasoning>,
+    budget: Option<&std::ops::RangeInclusive<u32>>,
+) -> Option<rig::serde_json::Value> {
+    let reasoning = reasoning?;
+    let word = match &reasoning {
+        Reasoning::Effort(effort) => effort.as_str(),
+        Reasoning::Off => "none",
+        _ => return None,
+    };
+    Some(match route {
+        GoRoute::Chat => rig::serde_json::json!({ "reasoning_effort": word }),
+        GoRoute::Responses => {
+            rig::serde_json::json!({ "reasoning": { "effort": word } })
+        }
+        GoRoute::Messages => {
+            if matches!(reasoning, Reasoning::Off) {
+                rig::serde_json::json!({ "thinking": { "type": "disabled" } })
+            } else {
+                let tokens = thinking_budget(word, budget);
+                rig::serde_json::json!({
+                    "thinking": { "type": "enabled", "budget_tokens": tokens }
+                })
+            }
+        }
+    })
+}
+
+fn thinking_budget(word: &str, budget: Option<&std::ops::RangeInclusive<u32>>) -> u32 {
+    let base: u32 = match word {
+        "minimal" => 1024,
+        "low" => 2048,
+        "medium" => 4096,
+        "high" => 8192,
+        "xhigh" => 16384,
+        _ => 32768,
+    };
+    match budget {
+        Some(range) => base.clamp(*range.start(), *range.end()).max(1024),
+        None => base,
     }
 }
 
@@ -1070,22 +1160,21 @@ fn catalog_metas() -> Vec<ModelMeta> {
                 id: SharedString::from("glm-5.3"),
                 title: SharedString::from("glm-5.3"),
             },
-            anthropic: false,
+            route: GoRoute::Chat,
             support: ReasoningSupport::Unknown { default: None },
         });
     }
     metas
 }
 
-/// Verify the key against OpenCode Go and fetch its live model list,
-/// enriching each entry with catalog metadata (format, reasoning support)
+/// Fetch OpenCode Go's live model list through rig's Go client. (The Go
+/// dialect has no credential-check endpoint - nothing checks a key
+/// without spending tokens - so no verify call; the listing itself is
+/// the refresh, and an invalid key surfaces on the first send.)
+/// Enriches each entry with catalog metadata (route, reasoning support)
 /// where rig's catalog knows the model.
 async fn refresh_models(api_key: String) -> Result<Vec<ModelMeta>, String> {
     let client = rig::providers::opencode::go_new(api_key);
-    client
-        .verify()
-        .await
-        .map_err(|error| format!("key verification failed: {error}"))?;
     let list = client
         .list_models()
         .await
@@ -1117,7 +1206,7 @@ async fn refresh_models(api_key: String) -> Result<Vec<ModelMeta>, String> {
                         id: SharedString::from(info.id.clone()),
                         title: SharedString::from(title),
                     },
-                    anthropic: false,
+                    route: GoRoute::Chat,
                     support: ReasoningSupport::Unknown { default: None },
                 }
             }
