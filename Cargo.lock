@@ -9217,6 +9217,7 @@ dependencies = [
 name = "scanlateit"
 version = "0.1.0"
 dependencies = [
+ "futures",
  "gpui-kit",
  "rapidocr-core",
  "rig",

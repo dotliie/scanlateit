@@ -4,34 +4,46 @@
 //! variant picker, Send, and a Settings button opening a dialog for the
 //! OpenCode Go API key). Sending goes through rig's OpenCode Go provider
 //! (rig::providers::opencode); there is no hand-rolled HTTP here.
+//!
+//! Wiring:
+//! - Models seed from rig's built-in catalog (opencode-go vendor) and are
+//!   refreshed live via the client's list_models() once a key is set
+//!   (verify() + list on startup and on settings save).
+//! - The variant list is rebuilt per selected model from the catalog spec's
+//!   ReasoningSupport, so only efforts the model actually takes are offered.
+//! - Requests use spec.default_options(reasoning) plus the session cache key.
+//! - Turns stream: reasoning fragments land in a Thinking timeline entry and
+//!   text fragments in the Assistant entry, then FinalResponse's content
+//!   (thinking included) and usage replace them authoritatively.
 
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use futures::StreamExt as _;
 
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IndexPath, WindowExt as _, h_flex, v_flex,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     label::Label,
-    searchable_list::SearchableVec,
+    searchable_list::{SearchableListItem, SearchableVec},
     select::{Select, SelectEvent, SelectState},
 };
 use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder as _;
+use rig::catalog::{Catalog, ModelSpec, ReasoningSupport};
+use rig::completion::{Effort, GenerationOptions, OnUnsupported, Reasoning};
+use rig::message::AssistantContent;
 
-type ModelSelectState = SelectState<SearchableVec<SharedString>>;
-
-/// Reasoning-effort variants offered by the composer. "Default" sends no
-/// reasoning option and lets the provider pick.
-const VARIANTS: [&str; 7] = [
-    "Default", "Minimal", "Low", "Medium", "High", "XHigh", "Max",
-];
+type ModelSelectState = SelectState<SearchableVec<ModelChoice>>;
+type VariantSelectState = SelectState<SearchableVec<SharedString>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EntryKind {
     User,
     Assistant,
+    Thinking,
     System,
     Error,
 }
@@ -42,18 +54,127 @@ struct TimelineEntry {
     meta: SharedString,
 }
 
+/// One row of the model picker: the trigger shows the id, the dropdown row
+/// shows id + display name, and the committed value is the id.
+#[derive(Clone)]
+struct ModelChoice {
+    id: SharedString,
+    title: SharedString,
+}
+
+impl SearchableListItem for ModelChoice {
+    type Value = SharedString;
+
+    fn title(&self) -> SharedString {
+        self.title.clone()
+    }
+
+    fn display_title(&self) -> Option<AnyElement> {
+        Some(div().child(self.id.clone()).into_any_element())
+    }
+
+    fn value(&self) -> &SharedString {
+        &self.id
+    }
+}
+
+/// What sending needs to know about a model, extracted from its catalog
+/// spec (or defaults for a live-only model).
+#[derive(Clone)]
+struct ModelMeta {
+    choice: ModelChoice,
+    anthropic: bool,
+    support: ReasoningSupport,
+}
+
+/// A reasoning control the composer offers for the selected model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VariantChoice {
+    Default,
+    Off,
+    Effort(Effort),
+}
+
+impl VariantChoice {
+    fn label(&self) -> String {
+        match self {
+            Self::Default => "Default".to_string(),
+            Self::Off => "Off".to_string(),
+            Self::Effort(effort) => effort_label(*effort),
+        }
+    }
+
+    fn reasoning(&self) -> Option<Reasoning> {
+        match self {
+            Self::Default => None,
+            Self::Off => Some(Reasoning::Off),
+            Self::Effort(effort) => Some(Reasoning::Effort(*effort)),
+        }
+    }
+}
+
+fn effort_label(effort: Effort) -> String {
+    match effort.as_str() {
+        "minimal" => "Minimal",
+        "low" => "Low",
+        "medium" => "Medium",
+        "high" => "High",
+        "xhigh" => "XHigh",
+        "max" => "Max",
+        other => other,
+    }
+    .to_string()
+}
+
+/// The variants a model offers: Default always; Off only when the model can
+/// disable reasoning; effort levels exactly as the catalog lists them.
+/// Unknown support offers the full effort range (rig refuses nothing there).
+fn variant_options(support: &ReasoningSupport) -> Vec<(String, VariantChoice)> {
+    let mut out = vec![("Default".to_string(), VariantChoice::Default)];
+    match support {
+        ReasoningSupport::Listed {
+            levels, can_disable, ..
+        } => {
+            if *can_disable {
+                out.push(("Off".to_string(), VariantChoice::Off));
+            }
+            for effort in levels {
+                out.push((effort_label(*effort), VariantChoice::Effort(*effort)));
+            }
+        }
+        ReasoningSupport::None => {}
+        _ => {
+            for effort in [
+                Effort::Minimal,
+                Effort::Low,
+                Effort::Medium,
+                Effort::High,
+                Effort::XHigh,
+                Effort::Max,
+            ] {
+                out.push((effort_label(effort), VariantChoice::Effort(effort)));
+            }
+        }
+    }
+    out
+}
+
 struct HarnessView {
     composer_input: Entity<TextareaState>,
     api_key_input: Entity<InputState>,
     model_select: Entity<ModelSelectState>,
-    variant_select: Entity<ModelSelectState>,
+    variant_select: Entity<VariantSelectState>,
+    models: Vec<ModelMeta>,
     model_id: SharedString,
-    variant_index: usize,
+    variant_options: Vec<VariantChoice>,
+    variant_choice: VariantChoice,
+    variant_select_disabled: bool,
     api_key: String,
     session_id: String,
     history: Vec<rig::message::Message>,
     entries: Vec<TimelineEntry>,
     sending: bool,
+    refreshing_models: bool,
     scroll_handle: ScrollHandle,
     pending: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -61,33 +182,40 @@ struct HarnessView {
 
 impl HarnessView {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let models = go_model_ids();
-        let default_model_index = models
+        let metas = catalog_metas();
+        let default_index = metas
             .iter()
-            .position(|m| m.to_string() == "glm-5.3")
+            .position(|m| m.choice.id.to_string() == "glm-5.3")
             .unwrap_or(0);
-        let model_id = models
-            .get(default_model_index)
-            .cloned()
+        let model_id = metas
+            .get(default_index)
+            .map(|m| m.choice.id.clone())
             .unwrap_or_else(|| SharedString::from("glm-5.3"));
+        let model_items: Vec<ModelChoice> =
+            metas.iter().map(|m| m.choice.clone()).collect();
 
         let model_select = cx.new(|cx| {
             SelectState::new(
-                SearchableVec::new(models),
-                Some(IndexPath::new(default_model_index)),
+                SearchableVec::new(model_items),
+                Some(IndexPath::new(default_index)),
                 window,
                 cx,
             )
         });
 
+        let initial_support = metas
+            .get(default_index)
+            .map(|m| m.support.clone())
+            .unwrap_or(ReasoningSupport::Unknown { default: None });
+        let initial_variant_options = variant_options(&initial_support);
+        let variant_select_disabled = initial_variant_options.len() <= 1;
+        let variant_labels: Vec<SharedString> = initial_variant_options
+            .iter()
+            .map(|(label, _)| SharedString::from(label.clone()))
+            .collect();
         let variant_select = cx.new(|cx| {
             SelectState::new(
-                SearchableVec::new(
-                    VARIANTS
-                        .iter()
-                        .map(|v| SharedString::from(*v))
-                        .collect::<Vec<_>>(),
-                ),
+                SearchableVec::new(variant_labels),
                 Some(IndexPath::new(0)),
                 window,
                 cx,
@@ -112,16 +240,26 @@ impl HarnessView {
         });
 
         let subscriptions = vec![
-            cx.subscribe(&model_select, |this, _, event, cx| {
+            cx.subscribe(&model_select, |_this, _, event, cx| {
                 if let SelectEvent::Confirm(Some(value)) = event {
-                    this.model_id = value.clone();
-                    cx.notify();
+                    let selected = value.to_string();
+                    let weak = cx.entity().downgrade();
+                    cx.spawn(async move |_, cx| {
+                        let _ = weak.update_in(cx, |this, window, cx| {
+                            this.on_model_selected(selected, window, cx);
+                        });
+                    })
+                    .detach();
                 }
             }),
             cx.subscribe(&variant_select, |this, _, event, cx| {
                 if let SelectEvent::Confirm(Some(value)) = event {
-                    if let Some(index) = VARIANTS.iter().position(|v| value.to_string() == *v) {
-                        this.variant_index = index;
+                    if let Some(choice) = this
+                        .variant_options
+                        .iter()
+                        .find(|choice| choice.label() == value.to_string())
+                    {
+                        this.variant_choice = *choice;
                         cx.notify();
                     }
                 }
@@ -144,22 +282,32 @@ impl HarnessView {
             api_key_input,
             model_select,
             variant_select,
+            models: metas,
             model_id,
-            variant_index: 0,
-            api_key: initial_key,
+            variant_options: initial_variant_options
+                .iter()
+                .map(|(_, choice)| *choice)
+                .collect(),
+            variant_choice: VariantChoice::Default,
+            variant_select_disabled,
+            api_key: initial_key.clone(),
             session_id: new_session_id(),
             history: Vec::new(),
             entries: Vec::new(),
             sending: false,
+            refreshing_models: false,
             scroll_handle: ScrollHandle::new(),
             pending: None,
             _subscriptions: subscriptions,
         };
         view.push_entry(
             EntryKind::System,
-            "Rig harness ready. Pick a model and variant, set your OpenCode Go API key in Settings, then send a message.",
+            "Rig harness ready. Models are seeded from rig's catalog; with an API key set they refresh live from OpenCode Go.",
             "",
         );
+        if !initial_key.trim().is_empty() {
+            view.spawn_model_refresh(cx);
+        }
         view
     }
 
@@ -174,6 +322,121 @@ impl HarnessView {
             text: text.into(),
             meta: meta.into(),
         });
+    }
+
+    fn support_for(&self, model_id: &str) -> ReasoningSupport {
+        self.models
+            .iter()
+            .find(|m| m.choice.id.to_string() == model_id)
+            .map(|m| m.support.clone())
+            .unwrap_or(ReasoningSupport::Unknown { default: None })
+    }
+
+    fn on_model_selected(
+        &mut self,
+        selected_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.model_id = SharedString::from(selected_id);
+        self.rebuild_variants(window, cx);
+        cx.notify();
+    }
+
+    /// Rebuild the variant picker from the selected model's catalog support,
+    /// preserving the current choice when the new model offers it.
+    fn rebuild_variants(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let support = self.support_for(&self.model_id.to_string());
+        let options = variant_options(&support);
+        self.variant_options = options.iter().map(|(_, choice)| *choice).collect();
+        if !self.variant_options.contains(&self.variant_choice) {
+            self.variant_choice = VariantChoice::Default;
+        }
+        self.variant_select_disabled = options.len() <= 1;
+
+        let labels: Vec<SharedString> = options
+            .iter()
+            .map(|(label, _)| SharedString::from(label.clone()))
+            .collect();
+        let selected_label = SharedString::from(self.variant_choice.label());
+        self.variant_select.update(cx, |state, cx| {
+            state.set_items(SearchableVec::new(labels), window, cx);
+            state.set_selected_value(&selected_label, window, cx);
+        });
+    }
+
+    /// Replace the model list (e.g. after a live refresh), keep the current
+    /// selection when it still exists, then rebuild its variants.
+    fn apply_models(
+        &mut self,
+        metas: Vec<ModelMeta>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.models = metas;
+        let current = self.model_id.to_string();
+        let still_present = self
+            .models
+            .iter()
+            .any(|m| m.choice.id.to_string() == current);
+        if !still_present {
+            let preferred = self
+                .models
+                .iter()
+                .position(|m| m.choice.id.to_string() == "glm-5.3")
+                .or(Some(0));
+            if let Some(index) = preferred {
+                if let Some(meta) = self.models.get(index) {
+                    self.model_id = meta.choice.id.clone();
+                }
+            }
+        }
+
+        let items: Vec<ModelChoice> =
+            self.models.iter().map(|m| m.choice.clone()).collect();
+        let selected = self.model_id.clone();
+        self.model_select.update(cx, |state, cx| {
+            state.set_items(SearchableVec::new(items), window, cx);
+            state.set_selected_value(&selected, window, cx);
+        });
+        self.rebuild_variants(window, cx);
+    }
+
+    /// Verify the saved key and refresh the model list from OpenCode Go.
+    fn spawn_model_refresh(&mut self, cx: &mut Context<Self>) {
+        let key = self.api_key.clone();
+        if key.trim().is_empty() || self.refreshing_models {
+            return;
+        }
+        self.refreshing_models = true;
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let result = refresh_models(key).await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.refreshing_models = false;
+                match result {
+                    Ok(metas) => {
+                        let count = metas.len();
+                        this.apply_models(metas, window, cx);
+                        this.push_entry(
+                            EntryKind::System,
+                            format!("OpenCode Go key verified; {count} models available."),
+                            "",
+                        );
+                    }
+                    Err(error) => {
+                        this.push_entry(
+                            EntryKind::System,
+                            format!("Key check / model refresh failed: {error}"),
+                            "",
+                        );
+                    }
+                }
+                this.scroll_handle.scroll_to_bottom();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -198,32 +461,55 @@ impl HarnessView {
         }
 
         self.push_entry(EntryKind::User, SharedString::from(text.clone()), "");
+        self.push_entry(EntryKind::Thinking, "", "");
+        let thinking_idx = self.entries.len() - 1;
+        let base_meta = format!(
+            "{} · {}",
+            self.model_id,
+            self.variant_choice.label()
+        );
+        self.push_entry(EntryKind::Assistant, "", base_meta.clone());
+        let assistant_idx = self.entries.len() - 1;
+
         self.composer_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.sending = true;
         cx.notify();
         self.scroll_handle.scroll_to_bottom();
 
-        let meta = format!(
-            "{} · {}",
-            self.model_id,
-            VARIANTS.get(self.variant_index).copied().unwrap_or("Default")
-        );
         let api_key = self.api_key.clone();
         let model_id = self.model_id.to_string();
-        let variant = variant_to_effort(self.variant_index);
+        let reasoning = self.variant_choice.reasoning();
         let session_id = self.session_id.clone();
         let history = std::mem::take(&mut self.history);
 
         self.pending = Some(cx.spawn(async move |this, cx| {
-            let (new_history, result) =
-                rig_chat(api_key, model_id, variant, session_id, text, history).await;
+            let (new_history, result) = rig_stream_chat(
+                api_key,
+                model_id,
+                reasoning,
+                session_id,
+                text,
+                history,
+                this.clone(),
+                cx,
+                thinking_idx,
+                assistant_idx,
+            )
+            .await;
             let _ = this.update(cx, |this, cx| {
                 this.sending = false;
                 this.history = new_history;
                 match result {
-                    Ok(output) => {
-                        this.push_entry(EntryKind::Assistant, output, meta);
+                    Ok(outcome) => {
+                        if let Some(entry) = this.entries.get_mut(thinking_idx) {
+                            entry.text = SharedString::from(outcome.thinking);
+                        }
+                        if let Some(entry) = this.entries.get_mut(assistant_idx) {
+                            entry.text = SharedString::from(outcome.text);
+                            entry.meta =
+                                SharedString::from(format!("{base_meta}{}", outcome.usage_suffix));
+                        }
                     }
                     Err(error) => {
                         this.push_entry(
@@ -260,6 +546,7 @@ impl HarnessView {
                     "",
                 ),
             }
+            self.spawn_model_refresh(cx);
         }
         self.scroll_handle.scroll_to_bottom();
         cx.notify();
@@ -290,7 +577,7 @@ impl HarnessView {
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
                                 .child(
-                                    "Paste your key from opencode.ai/auth. It is stored locally                                      (scanlateit/opencode-go-key.txt) and sent only to OpenCode Go                                      through rig.",
+                                    "Paste your key from opencode.ai/auth. It is stored locally                                      (scanlateit/opencode-go-key.txt), verified against OpenCode Go                                      on save, and sent only to OpenCode Go through rig.",
                                 ),
                         ),
                 )
@@ -321,9 +608,11 @@ impl HarnessView {
         });
     }
 
-    fn render_entry(&self, entry: &TimelineEntry, cx: &mut App) -> AnyElement {
+    fn render_entry(&self, entry: &TimelineEntry, cx: &mut App) -> Option<AnyElement> {
         let theme = cx.theme();
         match entry.kind {
+            EntryKind::Thinking if entry.text.trim().is_empty() => None,
+            EntryKind::Assistant if entry.text.is_empty() && self.sending => None,
             EntryKind::User | EntryKind::Assistant => {
                 let (label, is_user) = if entry.kind == EntryKind::User {
                     ("You", true)
@@ -335,56 +624,82 @@ impl HarnessView {
                 } else {
                     theme.muted
                 };
-                v_flex()
-                    .gap_1()
-                    .when(is_user, |this| this.items_end())
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(label),
-                            )
-                            .when(!entry.meta.is_empty(), |this| {
-                                this.child(
+                Some(
+                    v_flex()
+                        .gap_1()
+                        .when(is_user, |this| this.items_end())
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
                                     div()
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
-                                        .child(entry.meta.clone()),
+                                        .child(label),
                                 )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .rounded(theme.radius)
-                            .bg(bg)
-                            .px_3()
-                            .py_2()
-                            .text_sm()
-                            .child(entry.text.clone()),
-                    )
-                    .into_any_element()
+                                .when(!entry.meta.is_empty(), |this| {
+                                    this.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(entry.meta.clone()),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .rounded(theme.radius)
+                                .bg(bg)
+                                .px_3()
+                                .py_2()
+                                .text_sm()
+                                .child(entry.text.clone()),
+                        )
+                        .into_any_element(),
+                )
             }
-            EntryKind::System | EntryKind::Error => {
-                let (label, color) = if entry.kind == EntryKind::Error {
-                    ("Error", theme.danger)
-                } else {
-                    ("Status", theme.muted_foreground)
-                };
+            EntryKind::Thinking => Some(
                 v_flex()
                     .gap_1()
                     .child(
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(label),
+                            .child("Thinking"),
                     )
-                    .child(div().text_sm().text_color(color).child(entry.text.clone()))
-                    .into_any_element()
+                    .child(
+                        div()
+                            .w_full()
+                            .rounded(theme.radius)
+                            .bg(theme.background)
+                            .px_3()
+                            .py_2()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(entry.text.clone()),
+                    )
+                    .into_any_element(),
+            ),
+            EntryKind::System | EntryKind::Error => {
+                let (label, color) = if entry.kind == EntryKind::Error {
+                    ("Error", theme.danger)
+                } else {
+                    ("Status", theme.muted_foreground)
+                };
+                Some(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(label),
+                        )
+                        .child(div().text_sm().text_color(color).child(entry.text.clone()))
+                        .into_any_element(),
+                )
             }
         }
     }
@@ -393,7 +708,9 @@ impl HarnessView {
 impl Render for HarnessView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let status = if self.sending {
+        let status = if self.refreshing_models {
+            SharedString::from("Refreshing models via rig...")
+        } else if self.sending {
             SharedString::from("Sending via rig...")
         } else if self.api_key.trim().is_empty() {
             SharedString::from("No OpenCode Go API key - open Settings")
@@ -435,7 +752,7 @@ impl Render for HarnessView {
                             .children(
                                 self.entries
                                     .iter()
-                                    .map(|entry| self.render_entry(entry, cx)),
+                                    .filter_map(|entry| self.render_entry(entry, cx)),
                             ),
                     ),
             )
@@ -443,26 +760,24 @@ impl Render for HarnessView {
                 v_flex()
                     .gap_2()
                     .p_3()
-                    .child(
-                        Textarea::new(&self.composer_input)
-                            .aria_label("Message"),
-                    )
+                    .child(Textarea::new(&self.composer_input).aria_label("Message"))
                     .child(
                         h_flex()
                             .items_center()
                             .gap_2()
                             .child(
-                                div().w_64().child(
+                                div().w_52().child(
                                     Select::new(&self.model_select)
                                         .placeholder("Model")
                                         .accessibility_label("Model"),
                                 ),
                             )
                             .child(
-                                div().w_40().child(
+                                div().w_32().child(
                                     Select::new(&self.variant_select)
                                         .placeholder("Variant")
-                                        .accessibility_label("Variant"),
+                                        .accessibility_label("Variant")
+                                        .disabled(self.variant_select_disabled),
                                 ),
                             )
                             .child(div().flex_1())
@@ -470,116 +785,349 @@ impl Render for HarnessView {
                                 Button::new("open-settings")
                                     .ghost()
                                     .label("Settings")
-                                    .on_click(cx.listener(
-                                        |this, _, window, cx| {
-                                            this.open_settings(window, cx);
-                                        },
-                                    )),
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_settings(window, cx);
+                                    })),
                             )
                             .child(
                                 Button::new("send-message")
                                     .primary()
-                                    .label(if self.sending {
-                                        "Sending..."
-                                    } else {
-                                        "Send"
-                                    })
+                                    .label(if self.sending { "Sending..." } else { "Send" })
                                     .loading(self.sending)
                                     .disabled(self.sending)
-                                    .on_click(cx.listener(
-                                        |this, _, window, cx| {
-                                            this.send(window, cx);
-                                        },
-                                    )),
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.send(window, cx);
+                                    })),
                             ),
                     ),
             )
     }
 }
 
-/// Run one turn through rig's OpenCode Go provider. Returns the (possibly
-/// unchanged, on error) history and the assistant output.
-async fn rig_chat(
+struct StreamOutcome {
+    text: String,
+    thinking: String,
+    usage_suffix: String,
+}
+
+/// Run one streamed turn through rig's OpenCode Go provider, forwarding
+/// reasoning/text deltas into the timeline entries at the given indices.
+/// Returns the (possibly unchanged, on error) history and the final outcome.
+async fn rig_stream_chat(
     api_key: String,
     model_id: String,
-    variant: Option<rig::completion::Effort>,
+    reasoning: Option<Reasoning>,
     session_id: String,
     prompt_text: String,
     mut history: Vec<rig::message::Message>,
-) -> (Vec<rig::message::Message>, Result<String, String>) {
-    let mut options = rig::completion::GenerationOptions::default()
-        // Go routes a conversation's requests by this header (rig maps
-        // cache_key to it); one key per conversation keeps turns together.
-        .cache_key(session_id)
-        // A variant a model does not support is dropped, not fatal.
-        .on_unsupported(rig::completion::OnUnsupported::Ignore);
-    if let Some(effort) = variant {
-        options = options.reasoning(effort);
-    }
+    view: WeakEntity<HarnessView>,
+    cx: &mut AsyncApp,
+    thinking_idx: usize,
+    assistant_idx: usize,
+) -> (Vec<rig::message::Message>, Result<StreamOutcome, String>) {
+    let spec = catalog_spec(&model_id);
+    let mut options = match spec {
+        Some(spec) => spec.default_options(reasoning),
+        None => {
+            let mut options = GenerationOptions::default();
+            if let Some(reasoning) = reasoning {
+                options = options.reasoning(reasoning);
+            }
+            options
+        }
+    };
+    // One cache key per conversation: Go routes its turns together by it.
+    options = options.cache_key(session_id);
+    // Listed support is exact, so an unsupported option is a real error;
+    // unknown support keeps rig's "refuses nothing" behaviour lenient.
+    let policy = match spec.map(|spec| &spec.reasoning) {
+        Some(ReasoningSupport::Listed { .. } | ReasoningSupport::None) => {
+            OnUnsupported::Error
+        }
+        _ => OnUnsupported::Ignore,
+    };
+    options = options.on_unsupported(policy);
 
-    let anthropic = is_anthropic_go_model(&model_id);
+    let anthropic = matches!(
+        spec.and_then(|spec| spec.format()),
+        Some(rig::providers::registry::Format::Anthropic)
+    );
     let result = if anthropic {
         let client = rig::providers::opencode::go_anthropic_new(api_key);
-        run_chat(client.completion(model_id), &prompt_text, &mut history, options).await
+        run_stream(
+            client.completion(model_id),
+            &prompt_text,
+            &mut history,
+            options,
+            &view,
+            cx,
+            thinking_idx,
+            assistant_idx,
+        )
+        .await
     } else {
         let client = rig::providers::opencode::go_new(api_key);
-        run_chat(client.completion(model_id), &prompt_text, &mut history, options).await
+        run_stream(
+            client.completion(model_id),
+            &prompt_text,
+            &mut history,
+            options,
+            &view,
+            cx,
+            thinking_idx,
+            assistant_idx,
+        )
+        .await
     };
     (history, result)
 }
 
-async fn run_chat(
+async fn run_stream(
     model: impl Into<rig::DynModel<rig::operation::Completion>>,
     prompt_text: &str,
     history: &mut Vec<rig::message::Message>,
-    options: rig::completion::GenerationOptions,
-) -> Result<String, String> {
+    options: GenerationOptions,
+    view: &WeakEntity<HarnessView>,
+    cx: &mut AsyncApp,
+    thinking_idx: usize,
+    assistant_idx: usize,
+) -> Result<StreamOutcome, String> {
     let agent = rig::AgentBuilder::new(model)
         .preamble(
             "You are a helpful assistant in a test harness app. Answer directly and concisely.",
         )
         .options(options)
         .build();
-    let response = agent
-        .chat(prompt_text, history)
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(response.output())
+    let mut stream = agent
+        .prompt(prompt_text)
+        .history(history.iter().cloned())
+        .stream();
+
+    let mut text_buf = String::new();
+    let mut think_buf = String::new();
+    let mut outcome: Option<StreamOutcome> = None;
+
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(rig::agent::MultiTurnStreamItem::StreamAssistantItem(
+                rig::streaming::Item::Event(rig::streaming::StreamEvent::Text {
+                    text, ..
+                }),
+            )) => {
+                text_buf.push_str(&text);
+                update_stream_entries(
+                    view,
+                    cx,
+                    thinking_idx,
+                    assistant_idx,
+                    &think_buf,
+                    &text_buf,
+                );
+            }
+            Ok(rig::agent::MultiTurnStreamItem::StreamAssistantItem(
+                rig::streaming::Item::Event(rig::streaming::StreamEvent::Reasoning {
+                    text, ..
+                }),
+            )) => {
+                think_buf.push_str(&text);
+                update_stream_entries(
+                    view,
+                    cx,
+                    thinking_idx,
+                    assistant_idx,
+                    &think_buf,
+                    &text_buf,
+                );
+            }
+            Ok(rig::agent::MultiTurnStreamItem::ModelTurnRetried { .. }) => {
+                // Provisional output for the rejected turn is discarded.
+                text_buf.clear();
+                think_buf.clear();
+                update_stream_entries(
+                    view,
+                    cx,
+                    thinking_idx,
+                    assistant_idx,
+                    &think_buf,
+                    &text_buf,
+                );
+            }
+            Ok(rig::agent::MultiTurnStreamItem::FinalResponse(response)) => {
+                history.extend(response.messages().iter().cloned());
+                let extracted = extract_thinking(response.content());
+                if !extracted.is_empty() {
+                    think_buf = extracted;
+                }
+                let output = response.output();
+                if !output.is_empty() {
+                    text_buf = output;
+                }
+                if text_buf.is_empty() && think_buf.is_empty() {
+                    text_buf = "(empty response from model)".to_string();
+                }
+                let usage = response.usage();
+                let mut usage_suffix = String::new();
+                if let Some(tokens) = usage.input_tokens {
+                    usage_suffix.push_str(&format!(" · in {tokens}"));
+                }
+                if let Some(tokens) = usage.output_tokens {
+                    usage_suffix.push_str(&format!(" · out {tokens}"));
+                }
+                if let Some(tokens) = usage.reasoning_tokens {
+                    usage_suffix.push_str(&format!(" · think {tokens}"));
+                }
+                outcome = Some(StreamOutcome {
+                    text: text_buf.clone(),
+                    thinking: think_buf.clone(),
+                    usage_suffix,
+                });
+            }
+            Ok(_) => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+
+    Ok(outcome.unwrap_or(StreamOutcome {
+        text: text_buf,
+        thinking: think_buf,
+        usage_suffix: String::new(),
+    }))
 }
 
-fn is_anthropic_go_model(model_id: &str) -> bool {
-    let spec = rig::catalog::Catalog::builtin()
+fn update_stream_entries(
+    view: &WeakEntity<HarnessView>,
+    cx: &mut AsyncApp,
+    thinking_idx: usize,
+    assistant_idx: usize,
+    thinking: &str,
+    text: &str,
+) {
+    let thinking = thinking.to_string();
+    let text = text.to_string();
+    let _ = view.update(cx, |this, cx| {
+        if let Some(entry) = this.entries.get_mut(thinking_idx) {
+            entry.text = SharedString::from(thinking);
+        }
+        if let Some(entry) = this.entries.get_mut(assistant_idx) {
+            entry.text = SharedString::from(text);
+        }
+        this.scroll_handle.scroll_to_bottom();
+        cx.notify();
+    });
+}
+
+/// Concatenate the reasoning blocks of a final response, in order.
+fn extract_thinking(content: &[AssistantContent]) -> String {
+    let mut thinking = String::new();
+    for part in content {
+        if let AssistantContent::Reasoning(reasoning) = part {
+            if reasoning.redacted {
+                if thinking.is_empty() {
+                    thinking.push_str("[thinking redacted by provider]");
+                }
+            } else {
+                thinking.push_str(&reasoning.text);
+            }
+        }
+    }
+    thinking
+}
+
+fn catalog_spec(model_id: &str) -> Option<&'static ModelSpec> {
+    Catalog::builtin()
         .iter()
-        .find(|spec| spec.id == model_id && spec.provider.vendor() == "opencode-go");
-    matches!(
-        spec.and_then(|spec| spec.format()),
-        Some(rig::providers::registry::Format::Anthropic)
-    )
+        .find(|spec| spec.id == model_id && spec.provider.vendor() == "opencode-go")
 }
 
-fn go_model_ids() -> Vec<SharedString> {
-    let mut ids: Vec<SharedString> = rig::catalog::Catalog::builtin()
+fn meta_from_spec(spec: &ModelSpec) -> ModelMeta {
+    let title = if spec.display_name.is_empty() || spec.display_name == spec.id {
+        spec.id.clone()
+    } else {
+        format!("{} · {}", spec.id, spec.display_name)
+    };
+    ModelMeta {
+        choice: ModelChoice {
+            id: SharedString::from(spec.id.clone()),
+            title: SharedString::from(title),
+        },
+        anthropic: matches!(
+            spec.format(),
+            Some(rig::providers::registry::Format::Anthropic)
+        ),
+        support: spec.reasoning.clone(),
+    }
+}
+
+fn catalog_metas() -> Vec<ModelMeta> {
+    let mut metas: Vec<ModelMeta> = Catalog::builtin()
         .iter()
         .filter(|spec| spec.provider.vendor() == "opencode-go" && !spec.deprecated)
-        .map(|spec| SharedString::from(spec.id.clone()))
+        .map(meta_from_spec)
         .collect();
-    if ids.is_empty() {
-        ids.push(SharedString::from("glm-5.3"));
+    if metas.is_empty() {
+        metas.push(ModelMeta {
+            choice: ModelChoice {
+                id: SharedString::from("glm-5.3"),
+                title: SharedString::from("glm-5.3"),
+            },
+            anthropic: false,
+            support: ReasoningSupport::Unknown { default: None },
+        });
     }
-    ids
+    metas
 }
 
-fn variant_to_effort(index: usize) -> Option<rig::completion::Effort> {
-    use rig::completion::Effort;
-    match VARIANTS.get(index).copied().unwrap_or("Default") {
-        "Minimal" => Some(Effort::Minimal),
-        "Low" => Some(Effort::Low),
-        "Medium" => Some(Effort::Medium),
-        "High" => Some(Effort::High),
-        "XHigh" => Some(Effort::XHigh),
-        "Max" => Some(Effort::Max),
-        _ => None,
+/// Verify the key against OpenCode Go and fetch its live model list,
+/// enriching each entry with catalog metadata (format, reasoning support)
+/// where rig's catalog knows the model.
+async fn refresh_models(api_key: String) -> Result<Vec<ModelMeta>, String> {
+    let client = rig::providers::opencode::go_new(api_key);
+    client
+        .verify()
+        .await
+        .map_err(|error| format!("key verification failed: {error}"))?;
+    let list = client
+        .list_models()
+        .await
+        .map_err(|error| format!("model list failed: {error}"))?;
+
+    // Keep chat models when the endpoint types them; embeddings and other
+    // non-chat listings are not prompt targets.
+    let all = list.data;
+    let chat: Vec<_> = all
+        .iter()
+        .filter(|info| info.r#type.as_deref().map(|t| t == "chat").unwrap_or(true))
+        .cloned()
+        .collect();
+    let infos = if chat.is_empty() { all } else { chat };
+
+    let mut metas: Vec<ModelMeta> = infos
+        .iter()
+        .map(|info| match catalog_spec(&info.id) {
+            Some(spec) => meta_from_spec(spec),
+            None => {
+                let display = info.display_name();
+                let title = if display == info.id {
+                    info.id.clone()
+                } else {
+                    format!("{} · {}", info.id, display)
+                };
+                ModelMeta {
+                    choice: ModelChoice {
+                        id: SharedString::from(info.id.clone()),
+                        title: SharedString::from(title),
+                    },
+                    anthropic: false,
+                    support: ReasoningSupport::Unknown { default: None },
+                }
+            }
+        })
+        .collect();
+    metas.sort_by(|a, b| a.choice.id.to_string().cmp(&b.choice.id.to_string()));
+    if metas.is_empty() {
+        return Err("no models returned by OpenCode Go".to_string());
     }
+    Ok(metas)
 }
 
 fn new_session_id() -> String {
@@ -625,7 +1173,23 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
             gpui_kit::init(cx);
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+            let options = WindowOptions {
+                // Compact default window; still centered on screen.
+                window_bounds: Some(WindowBounds::centered(
+                    None,
+                    Size {
+                        width: px(720.),
+                        height: px(540.),
+                    },
+                    cx,
+                )),
+                window_min_size: Some(Size {
+                    width: px(560.),
+                    height: px(420.),
+                }),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| HarnessView::new(window, cx))
             })
             .detach_and_log_err(cx);
