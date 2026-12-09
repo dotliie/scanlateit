@@ -766,7 +766,7 @@ impl Render for HarnessView {
                             .items_center()
                             .gap_2()
                             .child(
-                                div().w_52().child(
+                                div().w_48().child(
                                     Select::new(&self.model_select)
                                         .placeholder("Model")
                                         .accessibility_label("Model"),
