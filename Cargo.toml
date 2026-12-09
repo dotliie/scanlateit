@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 gpui-kit = "0.13.0"
-rapidocr-core = "0.3.1"
+rapidocr-core = { version = "0.3.1", features = ["directml"] }
 rig = "0.47.2"
 
 [profile.dev.package."*"]
