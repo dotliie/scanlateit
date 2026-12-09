@@ -1,0 +1,16 @@
+[package]
+name = "scanlateit"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+gpui-kit = "0.13.0"
+rapidocr-core = "0.3.1"
+rig = "0.47.2"
+
+[profile.dev.package."*"]
+debug = "line-tables-only"
+
+[patch.crates-io]
+# avoid conflict
+rig-fastembed = { path = "patches/rig-fastembed" }
