@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -44,5 +45,10 @@ jobs:
         with:
           shared-key: ubuntu-check
 
-      - name: Cargo check
-        run: cargo check
+      - name: Install blaze
+        run: |
+          curl -fsSL https://ix.dev/blaze | sh
+          echo "$HOME/.blaze/bin" >> "$GITHUB_PATH"
+
+      - name: Blaze check
+        run: blaze check
